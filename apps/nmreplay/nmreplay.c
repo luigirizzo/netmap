@@ -617,6 +617,11 @@ struct _qs { /* shared queue */
 	uint64_t	cons_now;	/* most recent producer timestamp */
 	uint64_t	rx_wait;	/* stats */
 
+	/* finite replay support */
+	uint32_t	loop_count;	/* requested number of pcap passes; 0 means infinite */
+	uint32_t	loops_done;	/* number of completed pcap passes in finite mode */
+	int		replay_complete;	/* set on normal finite completion */
+
 	/* shared fields */
 	volatile uint64_t _tail ALIGN_CACHE ;	/* producer writes here */
 	volatile uint64_t _head ALIGN_CACHE ;	/* consumer reads from here */
@@ -624,6 +629,7 @@ struct _qs { /* shared queue */
 
 struct pipe_args {
 	int		wait_link;
+	int		err;		/* fatal error to propagate to main() */
 
 	pthread_t	cons_tid;	/* main thread */
 	pthread_t	prod_tid;	/* producer thread */
@@ -754,9 +760,15 @@ pcap_prod(void *_pa)
 
     /*
      * For speed we make sure the trace is at least some 1000 packets,
-     * so we may need to loop the trace more than once (for short traces)
+     * so we may need to loop the trace more than once (for short traces).
+     * In finite replay mode (-n) we keep a single copy of the trace so
+     * that one queue cycle corresponds to one pass through the pcap.
      */
-    loops = (1 + 10000 / pf->tot_pkt);
+    if (q->loop_count > 0) {
+	loops = 1;
+    } else {
+	loops = (1 + 10000 / pf->tot_pkt);
+    }
     tot_pkts = loops * pf->tot_pkt;
     need = loops * pf->tot_bytes_rounded + sizeof(struct q_pkt);
     q->buf = calloc(1, need);
@@ -864,6 +876,14 @@ cons(void *_pa)
 	__builtin_prefetch (q->buf + p->next);
 
 	if (q->cons_head == q->cons_tail) {	//reset record
+	    if (q->loop_count > 0) {
+		q->loops_done++;
+		if (q->loops_done >= q->loop_count) {
+		    q->replay_complete = 1;
+		    do_abort = 1;
+		    break;
+		}
+	    }
 	    ND("Transmission restarted");
 	    /*
 	     * add to q->t0 the time for the last packet
@@ -903,7 +923,18 @@ cons(void *_pa)
 	/* drain packets from the queue */
 	q->rx++;
     }
-    D("exiting on abort");
+    /*
+     * Flush any packets still sitting in the TX ring before we exit,
+     * otherwise the tail of the last burst is never transmitted.
+     */
+    if (pending > 0) {
+	ioctl(pa->pb->fd, NIOCTXSYNC, 0);
+	pending = 0;
+    }
+    if (q->replay_complete)
+	D("replay complete (%u loops)", q->loop_count);
+    else
+	D("exiting on abort");
     return NULL;
 }
 
@@ -928,6 +959,11 @@ nmreplay_main(void *_a)
 	EEE("unable to read file %s", cap_fname);
 	goto fail;
     }
+    if (q->pcap->tot_pkt == 0) {
+	EEE("pcap file %s contains no packets", cap_fname);
+	a->err = 1;
+	goto fail;
+    }
     pcap_prod((void*)a);
     destroy_pcap(q->pcap);
     q->pcap = NULL;
@@ -941,7 +977,12 @@ nmreplay_main(void *_a)
     WWW("prepare to send packets");
     usleep(1000);
     cons((void*)a);
-    EEE("exiting on abort");
+    if (a->pb != NULL) {
+	nmport_close(a->pb);
+	a->pb = NULL;
+    }
+    if (!q->replay_complete)
+	EEE("exiting on abort");
 fail:
     if (q->pcap != NULL) {
 	destroy_pcap(q->pcap);
@@ -965,7 +1006,7 @@ static void
 usage(void)
 {
 	fprintf(stderr,
-	    "usage: nmreplay [-v] [-D delay] [-B {[constant,]bps|ether,bps|real,speedup}] [-L loss]\n"
+	    "usage: nmreplay [-v] [-n loops] [-D delay] [-B {[constant,]bps|ether,bps|real,speedup}] [-L loss]\n"
 	    "\t[-b burst] -f pcap-file -i <netmap:ifname|valeSSS:PPP>\n");
 	exit(1);
 }
@@ -1139,10 +1180,11 @@ main(int argc, char **argv)
 	// i	interface name
 	// w	wait link
 	// b	batch size
+	// n	finite replay loops (0 = infinite)
 	// v	verbose
 	// C	cpu placement
 
-	while ( (ch = getopt(argc, argv, "B:C:D:L:b:f:i:vw:")) != -1) {
+	while ( (ch = getopt(argc, argv, "B:C:D:L:b:f:i:n:vw:")) != -1) {
 		switch (ch) {
 		default:
 			D("bad option %c %s", ch, optarg);
@@ -1188,6 +1230,21 @@ main(int argc, char **argv)
 		case 'L': /* loss probability */
 			add_to(l, N_OPTS, optarg, "-L too many times");
 			break;
+
+		case 'n': {	/* finite replay loop count */
+			char *endptr;
+			unsigned long long parsed;
+
+			errno = 0;
+			parsed = strtoull(optarg, &endptr, 10);
+			if (errno == ERANGE || endptr == optarg ||
+			    *endptr != '\0' || optarg[0] == '-' ||
+			    parsed > UINT32_MAX) {
+				usage();
+			}
+			bp[0].q.loop_count = (uint32_t)parsed;
+			break;
+		}
 
 		case 'b':	/* burst */
 			bp[0].q.burst = atoi(optarg);
@@ -1268,8 +1325,10 @@ main(int argc, char **argv)
 	    bp[0].q.rx_qmax = (bp[0].q.rx_qmax * 7)/8; // ewma
 	    bp[0].q.prod_max_gap = (bp[0].q.prod_max_gap * 7)/8; // ewma
 	}
-	D("exiting on abort");
-	sleep(1);
+	if (!bp[0].q.replay_complete)
+		D("exiting on abort");
+	pthread_join(bp[0].cons_tid, NULL);
+	err += bp[0].err;
 
 	return (err);
 }
