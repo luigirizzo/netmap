@@ -1081,7 +1081,7 @@ cmd_apply(const struct _cfg *a, const char *arg, struct _qs *q, struct _cfg *dst
 	int i;
 
 	if (arg == NULL || *arg == '\0')
-		return 1; /* no argument may be ok */
+		return 0; /* no argument is ok */
 	if (a == NULL || dst == NULL) {
 		ED("program error - invalid arguments");
 		exit(1);
